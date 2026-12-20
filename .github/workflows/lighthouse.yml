@@ -1,0 +1,46 @@
+name: Pengujian Lighthouse SSR vs RSC
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_awal:
+        description: "Run awal"
+        default: "1"
+      run_akhir:
+        description: "Run akhir"
+        default: "10"
+      jeda:
+        description: "Jeda antar-audit (detik)"
+        default: "90"
+
+jobs:
+  uji:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Pasang Lighthouse 12.8.2
+        run: npm install -g lighthouse@12.8.2
+
+      - name: Jalankan pengujian
+        env:
+          RUN_AWAL: ${{ inputs.run_awal }}
+          RUN_AKHIR: ${{ inputs.run_akhir }}
+          JEDA: ${{ inputs.jeda }}
+          OUT: hasil
+        run: |
+          export CHROME_PATH="$(command -v google-chrome)"
+          bash scripts/uji_ulang.sh
+
+      - name: Unggah hasil
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasil-lighthouse-run-${{ inputs.run_awal }}-${{ inputs.run_akhir }}
+          path: hasil/
+          retention-days: 90
