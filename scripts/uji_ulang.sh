@@ -7,8 +7,9 @@
 #   1. Catat spesifikasi mesin (mesin.txt)
 #   2. Audit pemanasan setiap URL (dibuang) -> benchmarkIndex acuan (median)
 #   3. Run RUN_AWAL..RUN_AKHIR, urutan selang-seling (ganjil RSC dulu, genap SSR dulu)
-#   4. Audit dengan benchmarkIndex < acuan x BATAS_RASIO diulang sekali;
-#      hasil yang ditolak disimpan sebagai *.json.ditolak
+#   4. Audit diulang sekali jika: Lighthouse gagal (runtimeError / tanpa metrik)
+#      atau benchmarkIndex < acuan x BATAS_RASIO. Hasil yang ditolak disimpan
+#      sebagai *.json.ditolak (tidak terbaca skrip ekstraksi).
 #   5. Log: urutan_pengujian.csv
 # =====================================================================
 set -uo pipefail
@@ -22,7 +23,7 @@ LIGHTHOUSE="${LIGHTHOUSE:-lighthouse}"
 
 RSC="https://rsc.beritauptodate.my.id"
 SSR="https://ssr.beritauptodate.my.id"
-HALAMAN=("beranda" "kategori" "berita")
+IFS=',' read -r -a HALAMAN <<< "${HALAMAN_PILIH:-beranda,kategori,berita}"
 declare -A PATHS=(
   [beranda]="/"
   [kategori]="/kategori/nasional"
@@ -31,7 +32,7 @@ declare -A PATHS=(
 
 mkdir -p "$OUT" "$OUT/pemanasan"
 LOG="$OUT/urutan_pengujian.csv"
-[ -f "$LOG" ] || echo "run,halaman,urutan_ke,arsitektur,mulai_utc,benchmark_index,load_avg_1m,percobaan,status" > "$LOG"
+[ -f "$LOG" ] || echo "run,halaman,urutan_ke,arsitektur,mulai_utc,benchmark_index,load_avg_1m,percobaan,status,keterangan" > "$LOG"
 
 host_of() { if [ "$1" = "rsc" ]; then echo "$RSC"; else echo "$SSR"; fi; }
 
@@ -47,6 +48,12 @@ audit() {  # audit URL OUTPUT [--save-assets]
     --quiet
   [ -s "$2" ]
 }
+
+# Laporan sah: tanpa runtimeError dan audit metrics berisi data
+cek_laporan() {
+  jq -e '(.runtimeError == null) and ((.audits.metrics.details.items // []) | length > 0)' "$1" >/dev/null 2>&1
+}
+err_of() { jq -r '(.runtimeError.code // "TANPA_METRIK") + " " + ((.runtimeError.message // "") | .[0:80] | gsub("[,\n]"; " "))' "$1" 2>/dev/null || echo "TIDAK_TERBACA"; }
 
 bi_of() { jq -r '.environment.benchmarkIndex // 0' "$1" 2>/dev/null || echo 0; }
 load1() { cut -d' ' -f1 /proc/loadavg; }
@@ -72,7 +79,8 @@ for hal in "${HALAMAN[@]}"; do
     url="$(host_of "$ars")${PATHS[$hal]}"
     f="$OUT/pemanasan/pemanasan-$ars-$hal.json"
     echo "=== Pemanasan: $ars $hal ==="
-    if audit "$url" "$f"; then BIS+=("$(bi_of "$f")"); echo "  benchmarkIndex: ${BIS[-1]}"; fi
+    if audit "$url" "$f" && cek_laporan "$f"; then BIS+=("$(bi_of "$f")"); echo "  benchmarkIndex: ${BIS[-1]}"
+    else echo "  PERINGATAN: pemanasan gagal ($(err_of "$f"))"; fi
     sleep 20
   done
 done
@@ -94,22 +102,34 @@ for ((run=RUN_AWAL; run<=RUN_AKHIR; run++)); do
         echo "=== Run $run: $ars $hal (percobaan $coba) ==="
         curl -s -o /dev/null --max-time 30 "$url"; sleep 5   # pemanasan HTML
         mulai=$(date -u '+%Y-%m-%d %H:%M:%S'); beban=$(load1)
-        if audit "$url" "$f" --save-assets; then
-          bi=$(bi_of "$f"); status="ok"
-          if awk -v b="$bi" -v t="$BATAS" 'BEGIN{exit !(t>0 && b<t)}'; then status="bi_rendah"; fi
+        ket=""
+        if ! audit "$url" "$f" --save-assets; then
+          bi=0; status="gagal"; ket="berkas tidak terbentuk"
+        elif ! cek_laporan "$f"; then
+          bi=$(bi_of "$f"); status="gagal_lh"; ket=$(err_of "$f")
         else
-          bi=0; status="gagal"
+          bi=$(bi_of "$f"); status="ok"
+          if awk -v b="$bi" -v t="$BATAS" 'BEGIN{exit !(t>0 && b<t)}'; then status="bi_rendah"; ket="di bawah $BATAS"; fi
         fi
-        echo "  benchmarkIndex: $bi  load: $beban  -> $status"
-        echo "$run,$hal,$k,$ars,$mulai,$bi,$beban,$coba,$status" >> "$LOG"
+        echo "  benchmarkIndex: $bi  load: $beban  -> $status ${ket}"
+        echo "$run,$hal,$k,$ars,$mulai,$bi,$beban,$coba,$status,$ket" >> "$LOG"
         sleep "$JEDA"
         [ "$status" = "ok" ] && break
-        [ "$status" = "gagal" ] && break
-        if (( coba == 1 )); then mv -f "$f" "$f.ditolak"; echo "  -> audit diulang"; fi
+        if (( coba == 1 )); then
+          [ -f "$f" ] && mv -f "$f" "$f.ditolak"
+          echo "  -> audit diulang"
+        elif [ "$status" != "bi_rendah" ]; then
+          # gagal dua kali: jangan tinggalkan laporan rusak sebagai data
+          [ -f "$f" ] && mv -f "$f" "$f.ditolak"
+          echo "  -> GAGAL dua kali, pasangan ini perlu diulang manual"
+        else
+          echo "  -> benchmarkIndex tetap rendah; hasil dipakai, ditandai di log"
+        fi
       done
     done
   done
 done
 
 echo "Waktu selesai (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')" | tee -a "$OUT/mesin.txt"
-echo "Status ringkas:"; cut -d, -f9 "$LOG" | tail -n +2 | sort | uniq -c
+echo "Status ringkas (semua percobaan):"; cut -d, -f9 "$LOG" | tail -n +2 | sort | uniq -c
+echo "Laporan sah yang terkumpul: $(ls "$OUT"/report-*-run-*-hal-*.json 2>/dev/null | grep -v -e '\.trace\.' -e '\.devtoolslog\.' | wc -l)"
